@@ -5608,25 +5608,7 @@ export default function OrderingAppPage() {
                   <IconCheck size={10} color="#0c831f" />
                 </span>
               </div>
-              <div style={S.profileHeroInfo}>
-                <div style={{ ...S.profileHeroName, display: "flex", alignItems: "center", gap: 6 }}>
-                  <span>{customer?.name || "Customer"}</span>
-                  <span
-                    title="Verified customer"
-                    style={{
-                      display: "inline-grid",
-                      placeItems: "center",
-                      width: 16,
-                      height: 16,
-                      borderRadius: "50%",
-                      background: "#dcfce7",
-                    }}
-                  >
-                    <IconCheck size={10} color="#0c831f" />
-                  </span>
-                </div>
-                <div style={S.profileHeroPhone}>{customer?.email || "Google Account"}</div>
-              </div>
+              <div style={S.profileHeroPhone}>{customer?.email || "Google Account"}</div>
             </div>
           </div>
 
