@@ -99,7 +99,7 @@ export default function DeliveryCaptainApp() {
     };
 
     checkDailyOtpAuth();
-    const dayWatcher = setInterval(checkDailyOtpAuth, 30000);
+    const dayWatcher = setInterval(checkDailyOtpAuth, 60000);
     let lastHealAt = 0;
     const unsubCloud = subscribeToCloudHub((cloudState) => {
       if (!cloudState) return;
@@ -114,7 +114,7 @@ export default function DeliveryCaptainApp() {
 
         if (isTodayAuth && localDuty === "LOGGED_IN" && cloudDuty !== "LOGGED_IN") {
           const now = Date.now();
-          if (now - lastHealAt > 4000) {
+          if (now - lastHealAt > 6000) {
             lastHealAt = now;
             recordLocalStaffDuty({
               staffId: "sinchana",
@@ -133,7 +133,7 @@ export default function DeliveryCaptainApp() {
           }
         }
       } catch (e) {}
-    }, 1800);
+    }, 2000, { scope: "ops", storeId: "TIPTUR-HUB-KA44", batchWindowMs: 120 });
 
     return () => {
       clearInterval(dayWatcher);
@@ -210,6 +210,8 @@ export default function DeliveryCaptainApp() {
   const creditedOrderIdsRef = useRef(new Set());
   const activeOrderRef = useRef(activeOrder);
   activeOrderRef.current = activeOrder;
+  const isCheckedInRef = useRef(isCheckedIn);
+  isCheckedInRef.current = isCheckedIn;
   const remSecRef = useRef(CAPTAIN_SLA_SECONDS);
   const timerRef = useRef(null);
   const transitRef = useRef(null);
@@ -292,28 +294,47 @@ export default function DeliveryCaptainApp() {
     setTimeout(() => setActionSuccess(""), 3500);
   }
 
-  // Subscribe to Instant Zero-Lag Live Orders Store (< 10ms Cross-Tab Sync)
+  // Subscribe to Instant Zero-Lag Live Orders Store (deduplicated so mobile never lags on idle ticks)
   useEffect(() => {
+    let lastPrepSig = "";
+    let lastStagedSig = "";
     const unsub = subscribeToLiveOrders((liveOrders) => {
       const ordersList = safeArr(liveOrders);
+      const curActiveId = activeOrderRef.current?.id;
       const isPrepStatus = (s) => {
         const lower = String(s || "").toLowerCase();
-        return lower === "pending" || lower === "placed" || lower === "picking" || lower === "assigned";
+        return lower === "pending" || lower === "placed" || lower === "picking" || lower === "picked" || lower === "assigned";
       };
-      const inPrep = ordersList.filter((d) => d && isPrepStatus(d.status));
-      setIncomingAssignedOrders(inPrep);
+      const inPrep = ordersList.filter((d) => d && isPrepStatus(d.status) && (!curActiveId || d.id !== curActiveId));
+      const nextPrepSig = inPrep.map((d) => `${d.id}:${d.status}:${d.assignedRack || ""}:${d.delayMins || 0}`).join("|");
+      if (nextPrepSig !== lastPrepSig) {
+        lastPrepSig = nextPrepSig;
+        setIncomingAssignedOrders(inPrep);
+      }
 
       const readyDocs = ordersList.filter(
-        (d) => d && (String(d.status || "").toLowerCase() === "staged" || String(d.stage || "").toLowerCase().includes("staged"))
+        (d) =>
+          d &&
+          (!curActiveId || d.id !== curActiveId) &&
+          (String(d.status || "").toLowerCase() === "staged" ||
+            String(d.status || "").toLowerCase() === "packed" ||
+            (String(d.stage || "").toLowerCase().includes("staged") &&
+              !["dispatched", "en_route", "out_for_delivery", "delivered", "cancelled"].includes(String(d.status || "").toLowerCase())))
       );
-      setStagedOrders(readyDocs);
+      const nextStagedSig = readyDocs.map((d) => `${d.id}:${d.status}:${d.assignedRack || ""}:${d.delayMins || 0}`).join("|");
+      if (nextStagedSig !== lastStagedSig) {
+        lastStagedSig = nextStagedSig;
+        setStagedOrders(readyDocs);
+      }
 
       if (ordersList.length === 0) {
-        setActiveOrder(null);
-        activeOrderRef.current = null;
-        setActiveStep("awaiting_orders");
+        if (activeOrderRef.current) {
+          setActiveOrder(null);
+          activeOrderRef.current = null;
+          setActiveStep("awaiting_orders");
+        }
         stopOrderAlarm();
-      } else if (isCheckedIn && !activeOrderRef.current) {
+      } else if (isCheckedInRef.current && !activeOrderRef.current) {
         const isTripStatus = (s) => {
           const lower = String(s || "").toLowerCase();
           return lower === "dispatched" || lower === "en_route" || lower === "out_for_delivery";
@@ -368,6 +389,8 @@ export default function DeliveryCaptainApp() {
         }
       }
       if (data.type === "QUEUE_CLEARED") {
+        lastPrepSig = "";
+        lastStagedSig = "";
         setIncomingAssignedOrders([]);
         setStagedOrders([]);
         setActiveOrder(null);
@@ -383,13 +406,14 @@ export default function DeliveryCaptainApp() {
       unsubBus();
       stopOrderAlarm();
     };
-  }, [isCheckedIn]);
+  }, []);
 
   // Real-Time 8-Minute (480s) Countdown & Synchronized GPS Waypoint Progression (pure state updates outside functional updaters)
   const activeOrderId = activeOrder?.id || null;
   useEffect(() => {
     if (activeOrderId && activeStep === "en_route") {
       timerRef.current = setInterval(() => {
+        if (typeof document !== "undefined" && document.hidden) return;
         const next = Math.max(0, remSecRef.current - 1);
         remSecRef.current = next;
         const elapsedNow = Math.max(0, CAPTAIN_SLA_SECONDS - next);
@@ -488,6 +512,8 @@ export default function DeliveryCaptainApp() {
       remSecRef.current = CAPTAIN_SLA_SECONDS;
       setActiveOrder(dispatchedOrder);
       activeOrderRef.current = dispatchedOrder;
+      setStagedOrders((prev) => prev.filter((o) => o && o.id !== targetOrder.id));
+      setIncomingAssignedOrders((prev) => prev.filter((o) => o && o.id !== targetOrder.id));
       setRemainingSec(CAPTAIN_SLA_SECONDS);
       setArrivingMinutes(8);
       setDistanceLeftKm(1.5);
@@ -844,6 +870,7 @@ export default function DeliveryCaptainApp() {
                       loop
                       muted
                       playsInline
+                      preload="metadata"
                       style={{
                         width: "100%",
                         height: 190,
@@ -853,10 +880,8 @@ export default function DeliveryCaptainApp() {
                         background: "#080c14",
                       }}
                     >
-                      <source src="/animations/task_search_icon_logo.mp4" type="video/mp4" />
                       <source src="/task_search_icon_logo.mp4" type="video/mp4" />
                       <source src="/tasksearching.mp4" type="video/mp4" />
-                      <source src="/task-searching.mp4" type="video/mp4" />
                       <source src="/videos/task-searching.mp4" type="video/mp4" />
                     </video>
                     <div
@@ -1131,11 +1156,21 @@ export default function DeliveryCaptainApp() {
 
                           <div style={{ marginTop: 14 }}>
                             <SlideButton
+                              key={`pickup-${ord.id}`}
+                              resetKey={ord.id}
                               text={`SLIDE TO ACCEPT & PICKUP (RACK ${rackId})`}
                               color="#0c831f"
                               icon={<IconRealisticScooter size={26} color="#ffffff" />}
                               onSlideComplete={() => handleConfirmPickupAndStartDelivery(ord)}
                             />
+                            <IOSButton
+                              variant="green"
+                              minHeight={52}
+                              onClick={() => handleConfirmPickupAndStartDelivery(ord)}
+                              style={{ marginTop: 4 }}
+                            >
+                              ⚡ Accept &amp; Pickup from Rack {rackId}
+                            </IOSButton>
                           </div>
                         </div>
                       );
@@ -1388,6 +1423,8 @@ export default function DeliveryCaptainApp() {
                 {deliveryMilestone === "reached_customer" && (
                   <div>
                     <SlideButton
+                      key={`deliver-${activeOrder?.id || "active"}`}
+                      resetKey={activeOrder?.id || "active"}
                       text="SLIDE TO CONFIRM DELIVERED"
                       color="#0c831f"
                       icon={<IconRealisticCheck size={24} color="#ffffff" />}

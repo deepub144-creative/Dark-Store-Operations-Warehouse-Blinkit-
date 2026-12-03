@@ -29,7 +29,22 @@ let inFlightPoll = null;
 let lastKnownRevision = 0;
 let lastKnownDateKey = "";
 let lastSeenServerBootId = "";
+let memoryHubCache = null;
+let deferredStorageTimer = null;
+let lastOrdersJsonWritten = "";
 const hydratedServerBoots = new Set();
+
+function computeOrdersFingerprint(orders) {
+  if (!Array.isArray(orders) || orders.length === 0) return "empty";
+  let out = String(orders.length);
+  const lim = Math.min(orders.length, 60);
+  for (let i = 0; i < lim; i++) {
+    const o = orders[i];
+    if (!o) continue;
+    out += `|${o.id || o.orderId || ""}:${o.status || ""}:${o.stage || ""}:${o.assignedRack || ""}:${o.pickerId || ""}:${o.captainId || ""}:${o.delayMins || 0}:${o.updatedAt || ""}`;
+  }
+  return out;
+}
 
 export function getSyncChannel() {
   if (typeof window !== "undefined" && "BroadcastChannel" in window) {
@@ -166,9 +181,12 @@ export function getCachedCloudHubState() {
   }
   let baseState = createInitialHubState(getTodayISTDateKey());
   try {
-    const parsed = safeStorage.getJson(STORAGE_CLOUD_CACHE_KEY, null);
+    const parsed = memoryHubCache || safeStorage.getJson(STORAGE_CLOUD_CACHE_KEY, null);
     if (parsed) {
-      baseState = rolloverStateIfNewDay(parsed, getTodayISTDateKey()).state;
+      baseState =
+        parsed.dateKey === getTodayISTDateKey() && memoryHubCache === parsed
+          ? { ...parsed }
+          : rolloverStateIfNewDay(parsed, getTodayISTDateKey()).state;
     }
 
     // Reconcile standalone flags so individual keys & hub cache never contradict
@@ -213,16 +231,18 @@ function writeCloudStateToStorage(state) {
     safeNum(state?.revision, 1)
   );
   lastKnownDateKey = state?.dateKey || getTodayISTDateKey();
+  memoryHubCache = state;
 
-  safeStorage.setJson(STORAGE_CLOUD_CACHE_KEY, state);
-  safeStorage.setJson(
-    STORAGE_ORDERS_KEY,
-    safeArr(state?.orders).slice(0, MAX_LOCAL_ORDERS)
-  );
-  safeStorage.setJson(
-    "auditx_complaints",
-    safeArr(state?.complaints).slice(0, MAX_LOCAL_ORDERS)
-  );
+  // Hot-path critical writes only (fast, bounded) so mobile Accept / Order taps never jank
+  const cappedOrders = safeArr(state?.orders).slice(0, MAX_LOCAL_ORDERS);
+  try {
+    const ordersJson = JSON.stringify(cappedOrders);
+    if (ordersJson !== lastOrdersJsonWritten) {
+      lastOrdersJsonWritten = ordersJson;
+      safeStorage.set(STORAGE_ORDERS_KEY, ordersJson);
+    }
+  } catch {}
+
   safeStorage.set(
     "auditx_store_open",
     state?.isStoreOpen !== false ? "true" : "false"
@@ -231,16 +251,6 @@ function writeCloudStateToStorage(state) {
     STORAGE_STORE_TS_KEY,
     String(safeNum(state?.storeStatusUpdatedAt, 0))
   );
-  safeStorage.setJson("auditx_oos_items", safeArr(state?.oosList));
-  safeStorage.setJson("auditx_inventory_units", state?.inventoryStockMap || {});
-  const incomingCustom = safeArr(state?.customCatalogItems);
-  const localCustom = safeArr(safeStorage.getJson("auditx_custom_catalog", []));
-  const mergedCustom = Array.from(
-    new Map([...localCustom, ...incomingCustom].map((it) => [it.sku, it])).values()
-  );
-  safeStorage.setJson("auditx_custom_catalog", mergedCustom);
-  safeStorage.setJson("auditx_customer_ratings", safeArr(state?.ratingsToday));
-  safeStorage.setJson("auditx_daily_history", safeArr(state?.dailyHistory));
 
   for (const id of ["thrupthi", "sinchana"]) {
     const entry = state?.staffStatus?.[id];
@@ -256,6 +266,34 @@ function writeCloudStateToStorage(state) {
   window.dispatchEvent(
     new CustomEvent("auditx_cloud_synced", { detail: state })
   );
+
+  // Defer heavier JSON cache serialization off the critical touch/render frame
+  if (deferredStorageTimer) clearTimeout(deferredStorageTimer);
+  const snap = state;
+  deferredStorageTimer = setTimeout(() => {
+    deferredStorageTimer = null;
+    try {
+      safeStorage.setJson(STORAGE_CLOUD_CACHE_KEY, snap);
+      safeStorage.setJson(
+        "auditx_complaints",
+        safeArr(snap?.complaints).slice(0, MAX_LOCAL_ORDERS)
+      );
+      safeStorage.setJson("auditx_oos_items", safeArr(snap?.oosList));
+      safeStorage.setJson("auditx_inventory_units", snap?.inventoryStockMap || {});
+      const incomingCustom = safeArr(snap?.customCatalogItems);
+      const localCustom = safeArr(safeStorage.getJson("auditx_custom_catalog", []));
+      const mergedCustom = Array.from(
+        new Map([...localCustom, ...incomingCustom].map((it) => [it.sku, it])).values()
+      );
+      safeStorage.setJson("auditx_custom_catalog", mergedCustom);
+      if (Array.isArray(snap?.ratingsToday)) {
+        safeStorage.setJson("auditx_customer_ratings", snap.ratingsToday);
+      }
+      if (Array.isArray(snap?.dailyHistory) && snap.dailyHistory.length > 0) {
+        safeStorage.setJson("auditx_daily_history", snap.dailyHistory);
+      }
+    } catch {}
+  }, 45);
 }
 
 export function applyCloudStateToLocalStorage(rawState, opts = {}) {
@@ -357,21 +395,23 @@ function shouldRehydrateServer(serverState, mergedState) {
   return false;
 }
 
-export async function fetchCloudHubState({ force = false, signal = null } = {}) {
+export async function fetchCloudHubState({ force = false, signal = null, scope = "full" } = {}) {
   if (typeof window === "undefined") return null;
   if (inFlightPoll && !force) return inFlightPoll;
 
   const todayKey = getTodayISTDateKey();
+  const safeScope = String(scope || "full").toLowerCase();
+  const scopeParam = safeScope && safeScope !== "full" ? `&scope=${encodeURIComponent(safeScope)}` : "";
   const revQuery =
     !force && lastKnownRevision && lastKnownDateKey === todayKey
-      ? `?rev=${encodeURIComponent(lastKnownRevision)}&date=${encodeURIComponent(todayKey)}`
-      : `?t=${Date.now()}`;
+      ? `?rev=${encodeURIComponent(lastKnownRevision)}&date=${encodeURIComponent(todayKey)}${scopeParam}`
+      : `?t=${Date.now()}${scopeParam}`;
 
   const task = (async () => {
     try {
       const res = await apiFetch(`/api/sync${revQuery}`, {
-        timeoutMs: 10000,
-        retries: 2,
+        timeoutMs: 8000,
+        retries: 1,
         dedupe: !force,
         signal,
       });
@@ -528,15 +568,13 @@ export async function dispatchCloudAction(action, payload = {}) {
   }
   const safePayload = payload && typeof payload === "object" ? payload : {};
   const idempotencyKey = safePayload.idempotencyKey || createIdempotencyKey(action);
-  const isOrderPlacement = action === "PLACE_ORDER" || action === "RESERVE_STOCK";
   const queueIfOffline = ![
     "HEARTBEAT",
     "REGISTER_LOGIN",
-    "PLACE_ORDER",
     "RESERVE_STOCK",
     "RELEASE_RESERVATION",
   ].includes(action);
-  const retries = action === "HEARTBEAT" || isOrderPlacement ? 0 : 2;
+  const retries = action === "HEARTBEAT" || action === "RESERVE_STOCK" ? 0 : 2;
 
   // Retrieve current warehouse session for staff authentication
   const whSess = safeStorage.getJson("auditx_wh_session", null) || safeStorage.getJson("auditx_staff", null);
@@ -827,7 +865,7 @@ export function subscribeToCloudHub(callback, intervalMs = 6000, options = {}) {
 
   const runSync = async (force = false) => {
     if (!active || !isOnlineNow()) return false;
-    const res = await fetchCloudHubState({ force, signal: abortController.signal });
+    const res = await fetchCloudHubState({ force, signal: abortController.signal, scope });
     if (!active) return false;
     if (res?.state) {
       failStreak = 0;
@@ -844,11 +882,13 @@ export function subscribeToCloudHub(callback, intervalMs = 6000, options = {}) {
     if (!active) return;
     if (pollTimer) clearTimeout(pollTimer);
     if (document.visibilityState === "hidden") return;
-    // Gentle 6s-10s HTTP fallback while SSE is live; faster when SSE unavailable
-    const effectiveInterval = sseConnected ? Math.max(intervalMs, 6500) : intervalMs;
+    // Keep responsive lightweight ?rev= polls (~2-2.8s) even when SSE connects to a single serverless instance
+    const effectiveInterval = sseConnected
+      ? Math.max(intervalMs, scope === "ops" ? 2000 : 2800)
+      : intervalMs;
     const delay =
       failStreak > 0
-        ? Math.min(12000, effectiveInterval * Math.pow(2, failStreak))
+        ? Math.min(10000, effectiveInterval * Math.pow(2, failStreak))
         : effectiveInterval;
     pollTimer = setTimeout(async () => {
       await runSync(false);
@@ -876,10 +916,12 @@ export function subscribeToCloudHub(callback, intervalMs = 6000, options = {}) {
     if (!active) return;
     if (
       e.key === STORAGE_CLOUD_CACHE_KEY ||
+      e.key === STORAGE_ORDERS_KEY ||
       e.key === "auditx_store_open" ||
       e.key === "auditx_device_thrupthi" ||
       e.key === "auditx_device_sinchana"
     ) {
+      memoryHubCache = null;
       const updated = getCachedCloudHubState();
       deliverCoalesced(updated, { fromStorage: true });
     }
@@ -995,6 +1037,7 @@ export function getAllLiveOrders() {
 export function clearAllLiveOrders(opts = {}) {
   if (typeof window === "undefined") return [];
   try {
+    lastOrdersJsonWritten = "";
     safeStorage.setJson(STORAGE_ORDERS_KEY, []);
     safeStorage.setJson("auditx_complaints", []);
     safeStorage.remove("auditx_customer_last_order");
@@ -1002,11 +1045,14 @@ export function clearAllLiveOrders(opts = {}) {
     safeStorage.set("auditx_queue_cleared", "true");
 
     const cached = getCachedCloudHubState();
-    applyCloudStateToLocalStorage({
-      ...cached,
-      orders: [],
-      complaints: [],
-    });
+    applyCloudStateToLocalStorage(
+      {
+        ...cached,
+        orders: [],
+        complaints: [],
+      },
+      { directWrite: true }
+    );
 
     const eventPayload = {
       type: "QUEUE_CLEARED",
@@ -1138,12 +1184,15 @@ export function updateLiveOrder(orderId, updates, opts = {}) {
     }
 
     const cappedList = updatedList.slice(0, MAX_LOCAL_ORDERS);
-    safeStorage.setJson(STORAGE_ORDERS_KEY, cappedList);
     const cached = getCachedCloudHubState();
-    applyCloudStateToLocalStorage({
-      ...cached,
-      orders: cappedList,
-    });
+    applyCloudStateToLocalStorage(
+      {
+        ...cached,
+        orders: cappedList,
+        updatedAt: new Date().toISOString(),
+      },
+      { directWrite: true }
+    );
 
     let eventType = "ORDER_UPDATED";
     if (updates?.status === "picking") eventType = "ORDER_PICKING_STARTED";
@@ -1171,7 +1220,8 @@ export function updateLiveOrder(orderId, updates, opts = {}) {
     );
 
     if (!opts.skipCloud) {
-      dispatchCloudAction("UPDATE_ORDER", { orderId, updates });
+      const idemKey = `upd_${orderId}_${updates?.status || "patch"}_${Math.floor(Date.now() / 1500)}`;
+      dispatchCloudAction("UPDATE_ORDER", { orderId, updates, idempotencyKey: idemKey });
     }
 
     return updatedOrder;
@@ -1263,17 +1313,28 @@ export function subscribeToEvents(callback) {
 export function subscribeToLiveOrders(callback) {
   if (typeof window === "undefined") return () => {};
 
+  let lastFingerprint = "";
+  const emitIfChanged = (orders, evt = null, force = false) => {
+    const clean = Array.isArray(orders) ? orders : [];
+    const fp = computeOrdersFingerprint(clean);
+    if (!force && !evt && fp === lastFingerprint) return;
+    lastFingerprint = fp;
+    callback(clean, evt);
+  };
+
   const initial = getAllLiveOrders();
-  callback(initial, null);
+  emitIfChanged(initial, null, true);
 
   const unsubEvents = subscribeToEvents((data) => {
-    const fresh = getAllLiveOrders();
-    callback(fresh, data);
+    const fresh = Array.isArray(data?.allOrders)
+      ? sanitizeOrders(data.allOrders)
+      : getAllLiveOrders();
+    emitIfChanged(fresh, data);
   });
 
   const handleCloud = (e) => {
     if (e?.detail?.orders) {
-      callback(sanitizeOrders(safeArr(e.detail.orders)), null);
+      emitIfChanged(sanitizeOrders(safeArr(e.detail.orders)), null);
     }
   };
   window.addEventListener("auditx_cloud_synced", handleCloud);
@@ -1285,9 +1346,9 @@ export function subscribeToLiveOrders(callback) {
     if (currentRaw && currentRaw !== lastSeen) {
       lastSeen = currentRaw;
       const fresh = safeJsonParse(currentRaw, null);
-      callback(Array.isArray(fresh) ? sanitizeOrders(fresh) : getAllLiveOrders(), null);
+      emitIfChanged(Array.isArray(fresh) ? sanitizeOrders(fresh) : getAllLiveOrders(), null);
     }
-  }, 500);
+  }, 2500);
 
   return () => {
     unsubEvents();

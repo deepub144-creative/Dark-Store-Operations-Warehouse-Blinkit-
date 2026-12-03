@@ -58,28 +58,40 @@ function ctxA() {
   }
 }
 
+let cachedNoiseBuffer = null;
+function getNoiseBuffer(A) {
+  if (cachedNoiseBuffer && cachedNoiseBuffer.sampleRate === A.sampleRate) {
+    return cachedNoiseBuffer;
+  }
+  const n = Math.min(A.sampleRate * 0.45, 22050) | 0;
+  const b = A.createBuffer(1, n, A.sampleRate);
+  const d = b.getChannelData(0);
+  for (let i = 0; i < n; i++) {
+    const t = 1 - i / n;
+    d[i] = (Math.random() * 2 - 1) * t * t * t;
+  }
+  cachedNoiseBuffer = b;
+  return b;
+}
+
 function boom(v = 0.2, low = 1800, dur = 0.35) {
   if (!snd || !mounted) return;
   const t = performance.now();
-  if (t - lastB < 25) return;
+  if (t - lastB < 45) return;
   lastB = t;
   const A = ctxA();
   if (!A || A.state !== "running") return;
-  const n = (A.sampleRate * dur) | 0;
-  const b = A.createBuffer(1, n, A.sampleRate);
-  const d = b.getChannelData(0);
-  for (let i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / n, 3);
   const s = A.createBufferSource();
   const g = A.createGain();
   const f = A.createBiquadFilter();
   f.type = "lowpass";
   f.frequency.value = low;
   g.gain.value = v;
-  s.buffer = b;
+  s.buffer = getNoiseBuffer(A);
   s.connect(f);
   f.connect(g);
   g.connect(A.destination);
-  s.start();
+  s.start(0, 0, Math.min(dur, 0.45));
 }
 
 function tone(f0, f1, dur, v, type = "sine") {
@@ -112,7 +124,7 @@ const crack = (n) => {
 };
 
 const spark = (x, y, vx, vy, c, d = 0.02, o = {}) => {
-  const maxCap = isMobileClient() ? 260 : 1200;
+  const maxCap = isMobileClient() ? 95 : 1200;
   if (S.length < maxCap) {
     S.push({ x, y, vx, vy, c, l: 1, d, s: o.s || 2, g: o.g ?? 0.05, f: o.f ?? 0.97, cr: o.cr });
   }
@@ -443,7 +455,7 @@ function sizeCanvas() {
   const cssW = Math.max(280, Math.round(r.width || Math.min(window.innerWidth, 440)));
   const cssH = window.innerHeight;
   const cssL = Math.round(r.left || 0);
-  const d = Math.min(window.devicePixelRatio || 1, 2);
+  const d = isMobileClient() ? 1 : Math.min(window.devicePixelRatio || 1, 2);
 
   cv.style.left = `${cssL}px`;
   cv.style.width = `${cssW}px`;
@@ -626,10 +638,14 @@ function mount(opts = {}) {
   window.addEventListener("resize", resizeHandler);
   GESTURE_EVENTS.forEach((ev) => window.addEventListener(ev, onUnlockGesture, { passive: true }));
 
-  const raf = () => {
+  let lastDrawAt = 0;
+  const mobileCap = isMobileClient();
+  const raf = (now) => {
     if (!mounted) return;
     rafId = requestAnimationFrame(raf);
     if (typeof document !== "undefined" && document.hidden) return;
+    if (mobileCap && now - lastDrawAt < 34) return;
+    lastDrawAt = now;
     stepFrame();
   };
   rafId = requestAnimationFrame(raf);

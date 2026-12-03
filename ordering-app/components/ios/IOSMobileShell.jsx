@@ -125,14 +125,24 @@ export default function IOSMobileShell({
     return () => io.disconnect();
   }, []);
 
-  // Passive scroll listener ONLY updates simple boolean fallback when needed
+  // Passive scroll listener updates state ONLY when crossing threshold booleans (zero per-pixel re-renders)
+  const scrolledRef = useRef(false);
+  const collapsedRef = useRef(false);
   useEffect(() => {
     const rootEl = scrollRef.current;
     if (!rootEl) return;
     const onScroll = () => {
       const y = rootEl.scrollTop;
-      setIsScrolled(y > 6);
-      setIsLargeCollapsed(y > 32);
+      const nextScrolled = y > 6;
+      const nextCollapsed = y > 32;
+      if (nextScrolled !== scrolledRef.current) {
+        scrolledRef.current = nextScrolled;
+        setIsScrolled(nextScrolled);
+      }
+      if (nextCollapsed !== collapsedRef.current) {
+        collapsedRef.current = nextCollapsed;
+        setIsLargeCollapsed(nextCollapsed);
+      }
     };
     rootEl.addEventListener("scroll", onScroll, { passive: true });
     return () => rootEl.removeEventListener("scroll", onScroll);
@@ -180,11 +190,19 @@ export default function IOSMobileShell({
 
   const handleTouchStart = useCallback(
     (e) => {
+      // Never hijack touches inside sliders, form controls, or explicit opt-out controls
+      if (e.target?.closest?.('[data-no-shell-gesture="true"], [role="slider"], input, textarea, select')) {
+        edgeStartRef.current = null;
+        pullStartYRef.current = null;
+        isPullingRef.current = false;
+        return;
+      }
+
       const touch = e.touches?.[0];
       if (!touch) return;
 
-      // Edge swipe-back detection (within 24px from left edge of viewport or frame)
-      if (onSwipeBack && touch.clientX <= 28) {
+      // Edge swipe-back detection (strictly within 20px from left edge)
+      if (onSwipeBack && touch.clientX <= 20) {
         edgeStartRef.current = {
           x: touch.clientX,
           y: touch.clientY,
@@ -207,31 +225,38 @@ export default function IOSMobileShell({
   );
 
   const handleTouchMove = useCallback((e) => {
+    if (!edgeStartRef.current && !isPullingRef.current) return;
     const touch = e.touches?.[0];
     if (!touch) return;
 
     if (edgeStartRef.current) {
       const dx = touch.clientX - edgeStartRef.current.x;
       const dy = Math.abs(touch.clientY - edgeStartRef.current.y);
-      if (dx > 8 && dx > dy * 1.2) {
-        setEdgeSwipeX(Math.min(180, dx * 0.75));
+      if (dx > 12 && dx > dy * 1.4) {
+        const nextX = Math.min(180, Math.round(dx * 0.75));
+        setEdgeSwipeX((prev) => (Math.abs(prev - nextX) >= 2 ? nextX : prev));
         return;
+      }
+      if (dy > 14 && dy > dx) {
+        edgeStartRef.current = null;
       }
     }
 
     if (isPullingRef.current && pullStartYRef.current !== null && scrollRef.current) {
       if (scrollRef.current.scrollTop > 1) {
         isPullingRef.current = false;
-        setPullDist(0);
+        setPullDist((prev) => (prev !== 0 ? 0 : prev));
         return;
       }
       const dy = touch.clientY - pullStartYRef.current;
-      if (dy > 0) {
-        // Rubber-band resistance curve
-        const damped = Math.min(82, Math.round(Math.pow(dy, 0.78) * 2.2));
-        setPullDist(damped);
-      } else {
-        setPullDist(0);
+      if (dy > 14) {
+        const damped = Math.min(82, Math.round(Math.pow(dy - 10, 0.78) * 2.2));
+        setPullDist((prev) => (Math.abs(prev - damped) >= 2 ? damped : prev));
+      } else if (dy < -4) {
+        // User is scrolling down normally — disengage pull tracking immediately so scroll has zero React work
+        isPullingRef.current = false;
+        pullStartYRef.current = null;
+        setPullDist((prev) => (prev !== 0 ? 0 : prev));
       }
     }
   }, []);

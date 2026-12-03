@@ -337,10 +337,12 @@ export async function POST(req) {
             pending: 1,
             assigned: 1,
             picking: 2,
+            picked: 2.5,
             staged: 3,
             packed: 3,
             dispatched: 4,
             "out for delivery": 4,
+            out_for_delivery: 4,
             en_route: 4,
             delivered: 5,
           };

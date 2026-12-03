@@ -1944,6 +1944,23 @@ export function buildScopedStateSnapshot(state, { scope = "full", userId = "" } 
       updatedAt: state.updatedAt,
     };
   }
+  if (scope === "ops") {
+    return {
+      hubId: state.hubId,
+      areaId: state.areaId,
+      dateKey: state.dateKey,
+      isStoreOpen: state.isStoreOpen,
+      storeStatusUpdatedAt: state.storeStatusUpdatedAt,
+      customCatalogItems: state.customCatalogItems,
+      inventoryStockMap: state.inventoryStockMap,
+      oosList: state.oosList,
+      orders: (state.orders || []).slice(0, 60),
+      staffStatus: state.staffStatus,
+      revision: state.revision,
+      stockVersion: state.stockVersion,
+      updatedAt: state.updatedAt,
+    };
+  }
   if (scope === "inventory") {
     return {
       hubId: state.hubId,

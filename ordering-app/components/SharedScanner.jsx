@@ -71,9 +71,17 @@ export default function SharedScanner({
         formats: ["qr_code", "code_128", "ean_13", "code_39", "upc_a"],
       });
 
-      const scanFrame = async () => {
+      let lastDetectAt = 0;
+      const scanFrame = async (now) => {
         if (!isMounted) return;
-        if (videoRef.current && videoRef.current.readyState >= 2 && !isProcessingRef.current) {
+        if (
+          now - lastDetectAt >= 220 &&
+          videoRef.current &&
+          videoRef.current.readyState >= 2 &&
+          !isProcessingRef.current &&
+          !document.hidden
+        ) {
+          lastDetectAt = now;
           try {
             const barcodes = await barcodeDetector.detect(videoRef.current);
             if (barcodes && barcodes.length > 0 && isMounted) {

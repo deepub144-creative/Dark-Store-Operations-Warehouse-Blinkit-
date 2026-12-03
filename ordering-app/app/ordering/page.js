@@ -443,6 +443,42 @@ function CatalogBoundaryProbe() {
   return null;
 }
 
+const LiveCountdownText = memo(function LiveCountdownText({
+  syncedSec,
+  stage,
+  isDelivered,
+  customBadge,
+  active,
+}) {
+  const [displaySec, setDisplaySec] = useState(syncedSec);
+  const secRef = useRef(syncedSec);
+
+  useEffect(() => {
+    secRef.current = syncedSec;
+    setDisplaySec(syncedSec);
+  }, [syncedSec]);
+
+  useEffect(() => {
+    if (!active || isDelivered || stage === "idle" || stage === "delivered" || stage === "rider_arrived" || stage === "packed_assigning") {
+      return;
+    }
+    const id = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      if (secRef.current <= 0) return;
+      secRef.current -= 1;
+      setDisplaySec(secRef.current);
+    }, 1000);
+    return () => clearInterval(id);
+  }, [active, isDelivered, stage]);
+
+  if (customBadge) return customBadge;
+  if (isDelivered || stage === "delivered") return "Delivered";
+  if (stage === "rider_arrived") return "Doorstep";
+  if (stage === "almost_doorstep") return `${displaySec}s`;
+  if (stage === "packed_assigning") return "Packed";
+  return `${Math.floor(displaySec / 60)}:${displaySec % 60 < 10 ? "0" : ""}${displaySec % 60}`;
+});
+
 const OrderingProductCard = memo(function OrderingProductCard({
   item,
   idx,
@@ -480,6 +516,9 @@ const OrderingProductCard = memo(function OrderingProductCard({
             ? "1px solid rgba(255, 149, 0, 0.4)"
             : "0.5px solid var(--ios-card-border)",
         boxShadow: "var(--ios-card-shadow)",
+        contentVisibility: "auto",
+        containIntrinsicSize: "160px 230px",
+        contain: "layout style",
       }}
     >
       <div style={S.productImageContainer}>
@@ -1266,7 +1305,12 @@ export default function OrderingAppPage() {
     }
     loadComplaints();
 
-    // Cross-device real-time cloud hub & <1s SSE subscription (syncs SM/ASM edits -> phones)
+    // Cross-device real-time cloud hub & lightweight customer-scoped sync (guards against no-op re-renders on mobile)
+    let lastOosSig = "";
+    let lastInvSig = "";
+    let lastCustomSig = "";
+    let lastComplaintsSig = "";
+    let lastOrdersSig = "";
     const unsubCloud = subscribeToCloudHub((cloudState, meta) => {
       if (!cloudState) return;
       const cloudOpen = cloudState.isStoreOpen !== false;
@@ -1279,14 +1323,24 @@ export default function OrderingAppPage() {
           triggerToast("🟢 Store is now OPEN! Bhaskar N S has opened the store for ordering.");
         }
       }
-      prevStoreOpenRef.current = cloudOpen;
-      setIsStoreOpen(cloudOpen);
+      if (prevStoreOpenRef.current !== cloudOpen) {
+        prevStoreOpenRef.current = cloudOpen;
+        setIsStoreOpen(cloudOpen);
+      }
 
       if (Array.isArray(cloudState.oosList)) {
-        setOosList(cloudState.oosList);
+        const sig = cloudState.oosList.join(",");
+        if (sig !== lastOosSig) {
+          lastOosSig = sig;
+          setOosList(cloudState.oosList);
+        }
       }
       if (cloudState.inventoryStockMap && typeof cloudState.inventoryStockMap === "object" && !Array.isArray(cloudState.inventoryStockMap)) {
-        setInventoryStockMap(cloudState.inventoryStockMap);
+        const sig = JSON.stringify(cloudState.inventoryStockMap);
+        if (sig !== lastInvSig) {
+          lastInvSig = sig;
+          setInventoryStockMap(cloudState.inventoryStockMap);
+        }
       }
       if (Array.isArray(cloudState.customCatalogItems)) {
         const local = safeArr(safeStorage.getJson("auditx_custom_catalog", []));
@@ -1295,16 +1349,32 @@ export default function OrderingAppPage() {
             [...local, ...(cloudState.customCatalogItems || [])].map((item) => [item.sku, item])
           ).values()
         );
-        setCustomCatalogItems(combined);
-        try { localStorage.setItem("auditx_custom_catalog", JSON.stringify(combined)); } catch {}
+        const sig = combined.map((i) => `${i.sku}:${i.units}:${i.price}`).join("|");
+        if (sig !== lastCustomSig) {
+          lastCustomSig = sig;
+          setCustomCatalogItems(combined);
+          try { localStorage.setItem("auditx_custom_catalog", JSON.stringify(combined)); } catch {}
+        }
       }
       if (Array.isArray(cloudState.complaints)) {
-        setCustomerComplaints(sanitizeComplaints(cloudState.complaints));
+        const cleaned = sanitizeComplaints(cloudState.complaints);
+        const sig = cleaned.map((c) => `${c.id}:${c.status}`).join("|");
+        if (sig !== lastComplaintsSig) {
+          lastComplaintsSig = sig;
+          setCustomerComplaints(cleaned);
+        }
       }
       if (Array.isArray(cloudState.orders)) {
-        checkActiveDelivery(cloudState.orders);
+        const sig = cloudState.orders
+          .slice(0, 30)
+          .map((o) => `${o?.id || o?.orderId}:${o?.status}:${o?.stage}:${o?.delayMins || 0}:${o?.updatedAt || ""}`)
+          .join("|");
+        if (sig !== lastOrdersSig) {
+          lastOrdersSig = sig;
+          checkActiveDelivery(cloudState.orders);
+        }
       }
-    }, 1800, { scope: "customer", storeId: "TIPTUR-HUB-KA44" });
+    }, 2200, { scope: "customer", storeId: "TIPTUR-HUB-KA44", batchWindowMs: 220 });
 
     const unsubBus = subscribeToEvents((data) => {
       if (!data) return;
@@ -1636,7 +1706,11 @@ export default function OrderingAppPage() {
       }
       const next = cur - 1;
       countdownSecRef.current = next;
-      setDeliveryCountdownSec(next);
+      // Avoid re-rendering the entire catalog page every single second:
+      // only sync parent state on minute boundaries or during the final 15 seconds
+      if (next <= 15 || Math.ceil(next / 60) !== Math.ceil(cur / 60)) {
+        setDeliveryCountdownSec(next);
+      }
       if (next === 15 && orderingStage !== "almost_doorstep") {
         setOrderingStage("almost_doorstep");
         playNotificationChime();
@@ -2145,29 +2219,35 @@ export default function OrderingAppPage() {
     const idemKey = pendingCheckoutIdemRef.current || createIdempotencyKey("ord");
     pendingCheckoutIdemRef.current = idemKey;
 
+    // Open payment sheet INSTANTLY (<16ms) so mobile checkout never freezes waiting on network
+    setShowPaymentModal(true);
+
     if (isOnlineNow() && (!activeReservation || activeReservation.idempotencyKey !== idemKey)) {
-      const res = await reserveCheckoutStock({
+      reserveCheckoutStock({
         idempotencyKey: idemKey,
         items: cartItemsList.map((it) => ({ sku: it.sku, qty: it.qty })),
         userId: customer?.customerId || "customer",
         storeId: "TIPTUR-HUB-KA44",
         ttlMs: 300000,
-      });
-      if (!res.ok && res.outOfStock) {
-        triggerToast(`⛔ ${res.error || "Selected item just ran out of stock."}`);
-        fetchCloudHubState({ force: true }).catch(() => { });
-        return;
-      }
-      if (res.ok && res.reservation) {
-        setActiveReservation({
-          reservationId: res.reservation.reservationId,
-          idempotencyKey: idemKey,
-          expiresAtMs: res.reservation.expiresAtMs || Date.now() + 300000,
-        });
-      }
+      })
+        .then((res) => {
+          if (pendingCheckoutIdemRef.current !== idemKey) return;
+          if (!res.ok && res.outOfStock) {
+            setShowPaymentModal(false);
+            triggerToast(`⛔ ${res.error || "Selected item just ran out of stock."}`);
+            fetchCloudHubState({ force: true, scope: "customer" }).catch(() => { });
+            return;
+          }
+          if (res.ok && res.reservation) {
+            setActiveReservation({
+              reservationId: res.reservation.reservationId,
+              idempotencyKey: idemKey,
+              expiresAtMs: res.reservation.expiresAtMs || Date.now() + 300000,
+            });
+          }
+        })
+        .catch(() => {});
     }
-
-    setShowPaymentModal(true);
   }
 
   function handleCancelPaymentModal() {
@@ -2746,8 +2826,8 @@ export default function OrderingAppPage() {
             <div
               style={{
                 background: "var(--ios-chrome-bg)",
-                WebkitBackdropFilter: "saturate(180%) blur(20px)",
-                backdropFilter: "saturate(180%) blur(20px)",
+                WebkitBackdropFilter: "blur(8px)",
+                backdropFilter: "blur(8px)",
                 borderTop: "0.5px solid var(--ios-sep)",
                 padding: "10px 14px",
               }}
@@ -4658,18 +4738,11 @@ export default function OrderingAppPage() {
                         {farm.video && (
                           <div style={S.farmVideoBox}>
                             <video
-                              ref={(el) => {
-                                if (el) {
-                                  el.muted = true;
-                                  el.defaultMuted = true;
-                                  el.play().catch(() => { });
-                                }
-                              }}
                               src={farm.video}
                               autoPlay
                               muted
                               playsInline
-                              preload="auto"
+                              preload="metadata"
                               controls
                               style={S.farmVideoPlayer}
                               onError={(e) => {
@@ -4934,16 +5007,13 @@ export default function OrderingAppPage() {
                         borderRadius: 4,
                       }}
                     >
-                      {customFloatingBadge ||
-                        (activeDeliveryOrder.status === "delivered" || orderingStage === "delivered"
-                          ? "Delivered"
-                          : orderingStage === "rider_arrived"
-                            ? "Doorstep"
-                            : orderingStage === "almost_doorstep"
-                              ? `${deliveryCountdownSec}s`
-                              : orderingStage === "packed_assigning"
-                                ? "Packed"
-                                : `${Math.floor(deliveryCountdownSec / 60)}:${deliveryCountdownSec % 60 < 10 ? "0" : ""}${deliveryCountdownSec % 60}`)}
+                      <LiveCountdownText
+                        syncedSec={deliveryCountdownSec}
+                        stage={orderingStage}
+                        isDelivered={activeDeliveryOrder.status === "delivered"}
+                        customBadge={customFloatingBadge}
+                        active={Boolean(activeDeliveryId)}
+                      />
                     </span>
                   </div>
                   <div

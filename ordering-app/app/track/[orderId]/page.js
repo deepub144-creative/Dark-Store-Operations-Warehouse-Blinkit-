@@ -114,7 +114,7 @@ export default function TrackOrderPage() {
     const unsub = subscribeNetworkStatus((snap) => {
       setIsOnline(snap.online);
       if (!wasOnline && snap.online) {
-        fetchCloudHubState({ force: true }).catch(() => {});
+        fetchCloudHubState({ force: true, scope: "customer" }).catch(() => {});
       }
       wasOnline = snap.online;
     });
@@ -220,7 +220,7 @@ export default function TrackOrderPage() {
 
     const onWakeSync = () => {
       if (typeof document !== "undefined" && document.visibilityState === "visible") {
-        fetchCloudHubState({ force: true }).catch(() => {});
+        fetchCloudHubState({ force: true, scope: "customer" }).catch(() => {});
       }
     };
     window.addEventListener("focus", onWakeSync);

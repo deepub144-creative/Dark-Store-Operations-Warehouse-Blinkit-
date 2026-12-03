@@ -733,7 +733,34 @@ export function mergeHubStates(
     merged.storeStatusUpdatedAt = curStoreTs;
   }
 
-  // ── Orders & Complaints Reconciliation (preserve active records across reloads & cold boots) ──
+  // ── Orders & Complaints Reconciliation (monotonic lifecycle progression + preserve active records) ──
+  const ORDER_STATUS_RANK = {
+    placed: 1,
+    pending: 1,
+    assigned: 1,
+    picking: 2,
+    picked: 2.5,
+    staged: 3,
+    packed: 3,
+    dispatched: 4,
+    "out for delivery": 4,
+    out_for_delivery: 4,
+    en_route: 4,
+    delivered: 5,
+    cancelled: 6,
+    payment_failed: 6,
+  };
+  const getOrderRank = (ord) => {
+    const st = String(ord?.status || "placed").toLowerCase().trim();
+    if (st in ORDER_STATUS_RANK) return ORDER_STATUS_RANK[st];
+    const stage = String(ord?.stage || "").toLowerCase();
+    if (stage.includes("delivered")) return 5;
+    if (stage.includes("out for delivery")) return 4;
+    if (stage.includes("staged") || stage.includes("packed")) return 3;
+    if (stage.includes("picked")) return 2.5;
+    if (stage.includes("picking")) return 2;
+    return 1;
+  };
   const orderMap = new Map();
   for (const o of cur.orders || []) {
     if (o && typeof o === "object") {
@@ -750,9 +777,18 @@ export function mergeHubStates(
         if (!existing) {
           orderMap.set(sid, o);
         } else {
-          const oTs = Date.parse(o.updatedAt || o.createdAt || "") || 0;
-          const eTs = Date.parse(existing.updatedAt || existing.createdAt || "") || 0;
-          orderMap.set(sid, oTs >= eTs ? { ...existing, ...o } : { ...o, ...existing });
+          const oRank = getOrderRank(o);
+          const eRank = getOrderRank(existing);
+          if (oRank > eRank) {
+            orderMap.set(sid, { ...existing, ...o });
+          } else if (eRank > oRank) {
+            // Never let a stale server poll or phone clock skew roll an accepted/staged/dispatched order backwards
+            orderMap.set(sid, { ...o, ...existing });
+          } else {
+            const oTs = Date.parse(o.updatedAt || o.createdAt || "") || 0;
+            const eTs = Date.parse(existing.updatedAt || existing.createdAt || "") || 0;
+            orderMap.set(sid, oTs >= eTs ? { ...existing, ...o } : { ...o, ...existing });
+          }
         }
       }
     }

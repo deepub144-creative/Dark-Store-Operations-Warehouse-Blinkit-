@@ -172,6 +172,7 @@ export default function OdPickerApp() {
 
   // Enforce Daily Shift OTP Login (IST Calendar Date) + Cloud Sync across devices
   useEffect(() => {
+    let staffSessionSynced = false;
     const checkDailyOtpAuth = () => {
       try {
         if (typeof window === "undefined") return;
@@ -180,11 +181,14 @@ export default function OdPickerApp() {
         const authDate = safeStorage.get("auditx_picker_auth_date", "") || "";
         if (isAuth && authDate === todayKey) {
           setIsPickerLoggedIn(true);
-          fetch("/api/auth/staff", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ mode: "terminal_session", staffId: "thrupthi" }),
-          }).catch(() => {});
+          if (!staffSessionSynced) {
+            staffSessionSynced = true;
+            fetch("/api/auth/staff", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ mode: "terminal_session", staffId: "thrupthi" }),
+            }).catch(() => {});
+          }
           if (safeStorage.get("auditx_device_thrupthi") === "LOGGED_IN") {
             setIsOnline(true);
             if (!Number(safeStorage.get("auditx_device_thrupthi_updated_at", "0") || 0)) {
@@ -210,7 +214,7 @@ export default function OdPickerApp() {
     };
 
     checkDailyOtpAuth();
-    const dayWatcher = setInterval(checkDailyOtpAuth, 30000);
+    const dayWatcher = setInterval(checkDailyOtpAuth, 60000);
     let lastHealAt = 0;
     const unsubCloud = subscribeToCloudHub((cloudState) => {
       if (!cloudState) return;
@@ -225,7 +229,7 @@ export default function OdPickerApp() {
 
         if (isTodayAuth && localDuty === "LOGGED_IN" && cloudDuty !== "LOGGED_IN") {
           const now = Date.now();
-          if (now - lastHealAt > 4000) {
+          if (now - lastHealAt > 6000) {
             lastHealAt = now;
             recordLocalStaffDuty({
               staffId: "thrupthi",
@@ -244,7 +248,7 @@ export default function OdPickerApp() {
           }
         }
       } catch (e) {}
-    }, 1800);
+    }, 2000, { scope: "ops", storeId: "TIPTUR-HUB-KA44", batchWindowMs: 120 });
 
     return () => {
       clearInterval(dayWatcher);
@@ -369,20 +373,30 @@ export default function OdPickerApp() {
   ]);
 
 
-  // Sync orders from BroadcastChannel & Firestore
   useEffect(() => {
     if (!isOnline) {
       stopOrderAlarm();
     }
+  }, [isOnline]);
 
+  // Sync orders from BroadcastChannel & Cloud Ops Hub (deduplicated so mobile never lags on idle ticks)
+  useEffect(() => {
+    let lastPendingSig = "";
     const unsub = subscribeToLiveOrders((liveOrders) => {
       const list = safeArr(liveOrders);
       const isPendingStatus = (s) => {
         const lower = String(s || "").toLowerCase();
         return lower === "pending" || lower === "placed" || lower === "assigned";
       };
-      const pendingDocs = list.filter((d) => d && isPendingStatus(d.status));
-      setUnassignedOrders(pendingDocs);
+      const curActiveId = activeOrderRef.current?.id;
+      const pendingDocs = list.filter(
+        (d) => d && isPendingStatus(d.status) && (!curActiveId || d.id !== curActiveId)
+      );
+      const nextSig = pendingDocs.map((d) => `${d.id}:${d.status}:${d.assignedRack || ""}`).join("|");
+      if (nextSig !== lastPendingSig) {
+        lastPendingSig = nextSig;
+        setUnassignedOrders(pendingDocs);
+      }
 
       if (isOnlineRef.current && pendingDocs.length > 0 && !activeOrderRef.current) {
         playOrderAlarm();
@@ -391,10 +405,15 @@ export default function OdPickerApp() {
       }
 
       if (list.length === 0) {
-        setUnassignedOrders([]);
-        setActiveOrder(null);
-        activeOrderRef.current = null;
-        setActiveStep("accept");
+        if (lastPendingSig !== "") {
+          lastPendingSig = "";
+          setUnassignedOrders([]);
+        }
+        if (activeOrderRef.current) {
+          setActiveOrder(null);
+          activeOrderRef.current = null;
+          setActiveStep("accept");
+        }
         stopOrderAlarm();
         return;
       }
@@ -408,7 +427,7 @@ export default function OdPickerApp() {
         );
         if (resume) {
           activeOrderRef.current = resume;
-          handleAcceptOrder(resume);
+          handleAcceptOrder(resume, { skipCloudSync: true });
         }
       }
     });
@@ -417,7 +436,7 @@ export default function OdPickerApp() {
       unsub();
       stopOrderAlarm();
     };
-  }, [isOnline]);
+  }, []);
 
   // Listen for Cross-Tab Captain Scan events
   useEffect(() => {
@@ -481,12 +500,13 @@ export default function OdPickerApp() {
   useEffect(() => {
     if (activeOrderId && activeStep === "picking") {
       timerRef.current = setInterval(() => {
+        if (typeof document !== "undefined" && document.hidden) return;
         const next = elapsedSecRef.current + 1;
         elapsedSecRef.current = next;
         setElapsedSec(next);
         setRemainingSec(Math.max(0, PICKER_SLA_SECONDS - next));
 
-        if (next > PICKER_SLA_SECONDS && activeOrderRef.current?.id) {
+        if (next > PICKER_SLA_SECONDS && next % 5 === 1 && activeOrderRef.current?.id) {
           const delaySec = next - PICKER_SLA_SECONDS;
           const delayMins = Math.ceil(delaySec / 60);
           const dynamicTotalSla = 10 + delayMins;
@@ -502,7 +522,7 @@ export default function OdPickerApp() {
               dynamicTotalSla,
               estimatedDeliveryMins: dynamicTotalSla,
             },
-            { skipCloud: next % 5 !== 1 }
+            { skipCloud: false }
           );
 
           broadcastEvent("PICKER_DELAY_UPDATED", {
@@ -541,7 +561,7 @@ export default function OdPickerApp() {
     showPickerToast(`✅ Aisle Rack ${code} QR Code Scanned & Verified by Thrupthi K S! Ready for Handover.`, 3500);
   }
 
-  function handleAcceptOrder(order) {
+  function handleAcceptOrder(order, opts = {}) {
     if (!order?.id) return;
     withIdempotentLock(`picker_accept_${order.id}`, async () => {
       stopOrderAlarm();
@@ -558,9 +578,21 @@ export default function OdPickerApp() {
       const resumedElapsed = isResumingSaved ? safeNum(savedProg.elapsedSec, 0) : 0;
       elapsedSecRef.current = resumedElapsed;
 
+      const acceptedOrder = {
+        ...order,
+        status: "picking",
+        stage: "Picking Items",
+        pickerId: "thrupthi",
+        pickerName: "Thrupthi K S",
+        assignedRack: rack.id,
+        rackQr: rack.qr,
+        acceptedAt: order.acceptedAt || new Date().toISOString(),
+      };
+
       setAssignedRack(rack);
-      setActiveOrder(order);
-      activeOrderRef.current = order;
+      setActiveOrder(acceptedOrder);
+      activeOrderRef.current = acceptedOrder;
+      setUnassignedOrders((prev) => prev.filter((o) => o && o.id !== order.id));
       setRemainingSec(Math.max(0, PICKER_SLA_SECONDS - resumedElapsed));
       setElapsedSec(resumedElapsed);
       setPickedItemsMap(isResumingSaved ? savedProg.pickedItemsMap || {} : {});
@@ -574,31 +606,33 @@ export default function OdPickerApp() {
         navigator.vibrate?.(12);
       } catch {}
 
-      updateLiveOrder(order.id, {
-        status: "picking",
-        stage: "Picking Items",
-        pickerId: "thrupthi",
-        pickerName: "Thrupthi K S",
-        assignedRack: rack.id,
-        rackQr: rack.qr,
-        acceptedAt: order.acceptedAt || new Date().toISOString(),
-      });
+      if (!opts.skipCloudSync) {
+        updateLiveOrder(order.id, {
+          status: "picking",
+          stage: "Picking Items",
+          pickerId: "thrupthi",
+          pickerName: "Thrupthi K S",
+          assignedRack: rack.id,
+          rackQr: rack.qr,
+          acceptedAt: acceptedOrder.acceptedAt,
+        });
 
-      if (db && order.id) {
-        try {
-          updateDoc(doc(db, "orders", String(order.id)), {
-            status: "picking",
-            stage: "Picking Items",
-            pickerId: "thrupthi",
-            pickerName: "Thrupthi K S",
-            assignedRack: rack.id,
-            rackQr: rack.qr,
-            acceptedAt: order.acceptedAt || new Date().toISOString(),
-          }).catch(() => {});
-        } catch {}
+        if (db && order.id) {
+          try {
+            updateDoc(doc(db, "orders", String(order.id)), {
+              status: "picking",
+              stage: "Picking Items",
+              pickerId: "thrupthi",
+              pickerName: "Thrupthi K S",
+              assignedRack: rack.id,
+              rackQr: rack.qr,
+              acceptedAt: acceptedOrder.acceptedAt,
+            }).catch(() => {});
+          } catch {}
+        }
+
+        showPickerToast(`⚡ Order #${order.orderNumber || order.id} Accepted! 2:00 Min Picker Timer Started.`, 3000);
       }
-
-      showPickerToast(`⚡ Order #${order.orderNumber || order.id} Accepted! 2:00 Min Picker Timer Started.`, 3000);
     });
   }
 
@@ -1307,6 +1341,7 @@ export default function OdPickerApp() {
                       loop
                       muted
                       playsInline
+                      preload="metadata"
                       style={{
                         width: "100%",
                         height: 220,
@@ -1316,10 +1351,8 @@ export default function OdPickerApp() {
                         background: "#080c14",
                       }}
                     >
-                      <source src="/animations/task_search_icon_logo.mp4" type="video/mp4" />
                       <source src="/task_search_icon_logo.mp4" type="video/mp4" />
                       <source src="/tasksearching.mp4" type="video/mp4" />
-                      <source src="/task-searching.mp4" type="video/mp4" />
                       <source src="/videos/task-searching.mp4" type="video/mp4" />
                     </video>
                     <div
@@ -1474,6 +1507,8 @@ export default function OdPickerApp() {
                         {/* SLIDE TO ACCEPT OR ONE-HAND 56PX ACCEPT */}
                         <div style={{ marginTop: 14 }}>
                           <SlideButton
+                            key={`accept-${ord.id}`}
+                            resetKey={ord.id}
                             text="SLIDE TO ACCEPT & START 2-MIN TIMER"
                             color="#0c831f"
                             icon={<IconRealisticPickerTrolley size={24} color="#ffffff" />}
@@ -2106,14 +2141,24 @@ export default function OdPickerApp() {
                 </div>
               </div>
 
-              {/* ─── HANDOVER SLIDER ─── */}
+              {/* ─── HANDOVER SLIDER + 1-TAP HANDOVER ─── */}
               <div style={S.slideDownContainer}>
                 <SlideButton
+                  key={`stage-${activeOrder?.id || assignedRack.id}`}
+                  resetKey={`${activeOrder?.id || ""}-${assignedRack.id}`}
                   text={`SLIDE TO HANDOVER BAG (RACK ${assignedRack.id})`}
                   color="#0c831f"
                   icon={<IconRealisticDeliveryBag size={24} color="#ffffff" />}
                   onSlideComplete={handleConfirmRackStaging}
                 />
+                <IOSButton
+                  variant="green"
+                  minHeight={52}
+                  onClick={handleConfirmRackStaging}
+                  style={{ marginTop: 4 }}
+                >
+                  ✓ Confirm Handover to Rack {assignedRack.id}
+                </IOSButton>
               </div>
             </div>
           )}
@@ -2225,8 +2270,8 @@ function PhoneCameraScannerModal({ modalData, onClose, onScanSuccess }) {
           stream = await navigator.mediaDevices.getUserMedia({
             video: {
               facingMode: { ideal: "environment" },
-              width: { ideal: 1280 },
-              height: { ideal: 720 },
+              width: { ideal: 720 },
+              height: { ideal: 480 },
             },
           });
         } catch {
@@ -2262,9 +2307,16 @@ function PhoneCameraScannerModal({ modalData, onClose, onScanSuccess }) {
           formats: ["qr_code", "code_128", "ean_13", "code_39", "upc_a", "ean_8"],
         });
 
-        const scan = async () => {
+        let lastDetectAt = 0;
+        const scan = async (now) => {
           if (!isMounted || isScannedRef.current) return;
-          if (videoRef.current && videoRef.current.readyState >= 2) {
+          if (
+            now - lastDetectAt >= 220 &&
+            videoRef.current &&
+            videoRef.current.readyState >= 2 &&
+            !document.hidden
+          ) {
+            lastDetectAt = now;
             try {
               const codes = await detector.detect(videoRef.current);
               if (codes && codes.length > 0 && isMounted) {

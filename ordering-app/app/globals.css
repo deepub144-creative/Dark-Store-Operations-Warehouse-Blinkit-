@@ -1005,7 +1005,7 @@ button.c {
   overscroll-behavior-y: contain;
   touch-action: pan-y;
   position: relative;
-  scroll-behavior: smooth;
+  scroll-behavior: auto;
 }
 
 .ios-navbar {
@@ -1014,8 +1014,8 @@ button.c {
   z-index: 60;
   padding-top: env(safe-area-inset-top, 0px);
   background: var(--ios-chrome-bg);
-  -webkit-backdrop-filter: saturate(180%) blur(20px);
-  backdrop-filter: saturate(180%) blur(20px);
+  -webkit-backdrop-filter: saturate(150%) blur(12px);
+  backdrop-filter: saturate(150%) blur(12px);
   border-bottom: 0.5px solid transparent;
   transition: border-color 180ms ease;
 }
@@ -1035,13 +1035,29 @@ button.c {
   padding-left: env(safe-area-inset-left, 0px);
   padding-right: env(safe-area-inset-right, 0px);
   background: var(--ios-chrome-bg);
-  -webkit-backdrop-filter: saturate(180%) blur(20px);
-  backdrop-filter: saturate(180%) blur(20px);
+  -webkit-backdrop-filter: saturate(150%) blur(12px);
+  backdrop-filter: saturate(150%) blur(12px);
   border-top: 0.5px solid var(--ios-sep);
   display: flex;
   align-items: center;
   justify-content: space-around;
   flex-shrink: 0;
+}
+
+@media (max-width: 768px) {
+  .ios-navbar,
+  .ios-tabbar {
+    -webkit-backdrop-filter: blur(6px);
+    backdrop-filter: blur(6px);
+    background: rgba(249, 249, 251, 0.94);
+  }
+}
+
+@media (max-width: 768px) and (prefers-color-scheme: dark) {
+  .ios-navbar,
+  .ios-tabbar {
+    background: rgba(28, 28, 30, 0.94);
+  }
 }
 
 .ios-card {
@@ -1050,6 +1066,7 @@ button.c {
   border: 0.5px solid var(--ios-card-border);
   box-shadow: var(--ios-card-shadow);
   color: var(--ios-label);
+  contain: layout style;
 }
 
 /* iOS Typography Scale */

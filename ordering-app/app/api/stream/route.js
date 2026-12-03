@@ -67,7 +67,12 @@ export async function GET(req) {
         storeId: requestedStore,
         areaId: requestedArea,
         snapshot: buildScopedStateSnapshot(initialState, {
-          scope: requestedScope === "sm" || requestedScope === "asm" || requestedScope === "md" ? "inventory" : "customer",
+          scope:
+            requestedScope === "sm" || requestedScope === "asm" || requestedScope === "md"
+              ? "inventory"
+              : requestedScope === "ops" || requestedScope === "full"
+                ? "ops"
+                : "customer",
           userId: session?.userId || "",
         }),
       });
