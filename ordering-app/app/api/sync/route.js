@@ -88,6 +88,7 @@ export async function GET(req) {
     const scopedState = buildScopedStateSnapshot(state, {
       scope,
       userId: session?.userId || "",
+      userEmail: session?.email || "",
     });
 
     return NextResponse.json({
@@ -992,6 +993,7 @@ export async function POST(req) {
       state: buildScopedStateSnapshot(mutRes.state, {
         scope: session?.roleCode === "CUSTOMER" ? "customer" : "full",
         userId: session?.userId || "",
+        userEmail: session?.email || "",
       }),
       revision: mutRes.state.revision,
       stockVersion: mutRes.state.stockVersion,

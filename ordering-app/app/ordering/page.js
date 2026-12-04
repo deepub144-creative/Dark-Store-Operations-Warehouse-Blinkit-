@@ -862,9 +862,57 @@ export default function OrderingAppPage() {
   const [rateCompleted, setRateCompleted] = useState(false);
   const [placedOrderAnimation, setPlacedOrderAnimation] = useState(null);
   const playedOrderPlacedIds = useRef(new Set());
+  const shownDeliveredReceiptIdsRef = useRef(new Set());
   const [receiptOrder, setReceiptOrder] = useState(null);
   const [showReceiptModal, setShowReceiptModal] = useState(false);
   const [latestDeliveredSlipOrder, setLatestDeliveredSlipOrder] = useState(null);
+
+  const handleOrderDeliveredLive = useCallback((rawOrder) => {
+    if (!rawOrder || typeof rawOrder !== "object") return;
+    const ordId = String(rawOrder.id || rawOrder.orderId || rawOrder.orderNumber || "").trim();
+    const deliveredObj = {
+      ...rawOrder,
+      status: "delivered",
+      stage: "Delivered",
+      deliveredAt: rawOrder.deliveredAt || new Date().toISOString(),
+    };
+
+    if (ordId) {
+      safeStorage.set("auditx_dismissed_track_order", ordId);
+    }
+    try {
+      const lastStored = safeStorage.getJson("auditx_customer_last_order", null);
+      const lastStoredId = String(lastStored?.id || lastStored?.orderId || lastStored?.orderNumber || "");
+      if (!lastStoredId || !ordId || lastStoredId === ordId) {
+        safeStorage.setJson("auditx_customer_last_order", { ...(lastStored || {}), ...deliveredObj });
+      }
+    } catch {}
+
+    const dismissedSlip = String(safeStorage.get("auditx_dismissed_slip_banner", "") || "");
+    if (!ordId || dismissedSlip !== ordId) {
+      setLatestDeliveredSlipOrder(deliveredObj);
+    }
+
+    setRateCompleted(false);
+    setShowRateOrderModal(false);
+    setDismissDeliveryBar(true);
+    setActiveDeliveryOrder(null);
+    setOrderingStage("delivered");
+    setDeliveryCountdownSec(0);
+    setPickerDelayMins(0);
+
+    // Trigger receipt slip modal & celebration sound once per delivered order (works cross-device!)
+    const receiptKey = ordId || `del_${deliveredObj.deliveredAt}`;
+    const alreadyShownStored = String(safeStorage.get("auditx_last_shown_delivered_receipt", "") || "");
+    if (!shownDeliveredReceiptIdsRef.current.has(receiptKey) && alreadyShownStored !== receiptKey) {
+      shownDeliveredReceiptIdsRef.current.add(receiptKey);
+      safeStorage.set("auditx_last_shown_delivered_receipt", receiptKey);
+      setReceiptOrder(deliveredObj);
+      setShowReceiptModal(true);
+      playSuccessChime();
+      triggerToast(`🎉 Order #${deliveredObj.orderNumber || ordId} Delivered! Your delivery slip is ready.`);
+    }
+  }, []);
 
   const syncPastOrdersWithLive = useCallback((ordersList) => {
     if (!Array.isArray(ordersList) || ordersList.length === 0) return;
@@ -1255,6 +1303,11 @@ export default function OrderingAppPage() {
         const activeSt = String(active?.status || "").toLowerCase();
         if (
           active &&
+          activeSt === "delivered"
+        ) {
+          handleOrderDeliveredLive(active);
+        } else if (
+          active &&
           activeSt !== "cancelled" &&
           activeSt !== "delivered" &&
           activeSt !== "arrived" &&
@@ -1539,10 +1592,6 @@ export default function OrderingAppPage() {
           setCustomFloatingBadge("");
         }
         if (data.type === "ORDER_DELIVERED") {
-          const ordId = String(
-            data.payload?.id || data.payload?.orderId || data.payload?.orderNumber || ""
-          );
-          if (ordId) safeStorage.set("auditx_dismissed_track_order", ordId);
           if (data.payload) {
             const deliveredObj = {
               ...data.payload,
@@ -1550,21 +1599,8 @@ export default function OrderingAppPage() {
               deliveredAt: data.payload.deliveredAt || new Date().toISOString(),
             };
             syncPastOrdersWithLive([deliveredObj]);
-            const dismissedSlip = String(safeStorage.get("auditx_dismissed_slip_banner", "") || "");
-            if (!ordId || dismissedSlip !== ordId) {
-              setLatestDeliveredSlipOrder(deliveredObj);
-            }
-            setReceiptOrder(deliveredObj);
-            setShowReceiptModal(true);
+            handleOrderDeliveredLive(deliveredObj);
           }
-          setRateCompleted(false);
-          setShowRateOrderModal(false);
-          setDismissDeliveryBar(true);
-          setActiveDeliveryOrder(null);
-          setOrderingStage("idle");
-          setPickerDelayMins(0);
-          playSuccessChime();
-          triggerToast("🎉 Order arrived at your doorstep!");
         }
       }
       if (data.type === "ORDER_RATED") {
@@ -1657,10 +1693,7 @@ export default function OrderingAppPage() {
             syncPastOrdersWithLive([data]);
             const st = String(data.status || "").toLowerCase();
             if (st === "delivered") {
-              setOrderingStage("delivered");
-              setDeliveryCountdownSec(0);
-              setLatestDeliveredSlipOrder(data);
-              setActiveDeliveryOrder(null);
+              handleOrderDeliveredLive(data);
             } else if (st === "dispatched" || st === "out_for_delivery") {
               setOrderingStage("rider_assigned");
             } else if (st === "packed" || st === "staged") {

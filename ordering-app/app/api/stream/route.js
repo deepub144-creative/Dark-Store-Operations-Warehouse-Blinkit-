@@ -74,6 +74,7 @@ export async function GET(req) {
                 ? "ops"
                 : "customer",
           userId: session?.userId || "",
+          userEmail: session?.email || "",
         }),
       });
 
@@ -107,13 +108,19 @@ export async function GET(req) {
             addedItem: evt.addedItem,
             removedSku: evt.removedSku,
           };
-          if (
-            evt.order &&
-            session?.userId &&
-            (evt.order.customerId === session.userId ||
-              String(evt.order.customerId || "").endsWith(session.userId))
-          ) {
-            custDelta.order = evt.order;
+          if (evt.order) {
+            const sessEmail = String(session?.email || "").trim().toLowerCase();
+            const ordEmail = String(evt.order.customerEmail || evt.order.email || "").trim().toLowerCase();
+            const ordCid = String(evt.order.customerId || "");
+            const matchesCustomer =
+              !session?.userId ||
+              (sessEmail && (ordEmail === sessEmail || ordCid.toLowerCase().includes(sessEmail))) ||
+              ordCid === session.userId ||
+              ordCid.endsWith(session.userId);
+            if (matchesCustomer) {
+              const { assignedStaffPhone, deliveryCaptainPhone, captainPhone, pickerPhone, ...safeOrd } = evt.order;
+              custDelta.order = safeOrd;
+            }
           }
           sendEvent("delta", custDelta);
           return;
