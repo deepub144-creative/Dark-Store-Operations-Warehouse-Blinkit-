@@ -134,20 +134,34 @@ export default function TrackOrderPage() {
       if (match.delayMins !== undefined && Number.isFinite(Number(match.delayMins))) {
         setPickerDelayMins(safeNum(match.delayMins, 0));
       }
-      if (match.status === "cancelled") {
+      const stLower = String(match.status || "").toLowerCase();
+      if (stLower === "cancelled") {
         setIsCancelled(true);
-      } else if (match.status === "delivered") {
-        advanceStageMonotonic("delivered");
+      } else if (stLower === "delivered") {
+        const newlyDelivered = advanceStageMonotonic("delivered");
         setArrivingMinutes(0);
         setRiderProgress(100);
         if (match.customerRatingSubmitted) {
           setRatingSubmitted(true);
         }
+        try {
+          const lastStored = safeStorage.getJson("auditx_customer_last_order", null);
+          const mid = String(match.id || match.orderId || orderId || "");
+          if (!lastStored || String(lastStored.id || lastStored.orderId || "") === mid) {
+            safeStorage.setJson("auditx_customer_last_order", { ...(lastStored || {}), ...match, status: "delivered" });
+          }
+        } catch {}
+        if (newlyDelivered) {
+          playSuccessChime();
+          setShowReceiptModal(true);
+          triggerToast("🎉 Order Delivered at Doorstep! Here is your delivery slip.");
+        }
       } else if (
-        match.status === "staged" ||
-        match.status === "picked" ||
-        match.status === "en_route" ||
-        match.status === "dispatched" ||
+        stLower === "staged" ||
+        stLower === "picked" ||
+        stLower === "en_route" ||
+        stLower === "dispatched" ||
+        stLower === "out_for_delivery" ||
         match.handoverToRiderCompleted
       ) {
         const startVal = match.dispatchedAt || match.stagedAt;

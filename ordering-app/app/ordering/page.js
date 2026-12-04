@@ -1294,9 +1294,29 @@ export default function OrderingAppPage() {
         const last = safeStorage.getJson("auditx_customer_last_order", null);
         const lastEmail = String(last?.customerEmail || last?.email || "").toLowerCase().trim();
         let active = null;
-        if (last && typeof last === "object" && (!lastEmail || lastEmail === customerEmail)) {
-          const live = liveOrders.find((o) => o && (o.id || o.orderId) === (last.id || last.orderId));
+        const matchById = (orders, target) => {
+          if (!target) return null;
+          const tid = String(target.id || target.orderId || target.orderNumber || "").trim();
+          if (!tid) return null;
+          return orders.find(
+            (o) =>
+              o &&
+              (String(o.id || "") === tid ||
+                String(o.orderId || "") === tid ||
+                String(o.orderNumber || "") === tid)
+          );
+        };
+        if (last && typeof last === "object" && (!lastEmail || !customerEmail || lastEmail === customerEmail)) {
+          const live = matchById(liveOrders, last);
           active = live || (!["cancelled", "delivered"].includes(String(last.status || "").toLowerCase()) ? last : null);
+        }
+        // Fallback: if local last-order wasn't matched, check latest order matching this customer's email
+        if (!active && customerEmail) {
+          const byEmail = liveOrders.find((o) => {
+            const oe = String(o?.customerEmail || o?.email || "").toLowerCase().trim();
+            return oe && oe === customerEmail;
+          });
+          if (byEmail) active = byEmail;
         }
         const dismissedOrderId = String(safeStorage.get("auditx_dismissed_track_order", "") || "");
         const activeId = String(active?.id || active?.orderId || active?.orderNumber || "");
@@ -1427,7 +1447,7 @@ export default function OrderingAppPage() {
           checkActiveDelivery(cloudState.orders);
         }
       }
-    }, 2200, { scope: "customer", storeId: "TIPTUR-HUB-KA44", batchWindowMs: 220 });
+    }, 1500, { scope: "customer", storeId: "TIPTUR-HUB-KA44", batchWindowMs: 120 });
 
     const unsubBus = subscribeToEvents((data) => {
       if (!data) return;
@@ -1656,6 +1676,9 @@ export default function OrderingAppPage() {
       }
       if (Array.isArray(state?.oosList)) {
         setOosList(state.oosList);
+      }
+      if (Array.isArray(state?.orders) && state.orders.length > 0) {
+        checkActiveDelivery(state.orders);
       }
     };
     window.addEventListener("storage", handleStorageEvent);

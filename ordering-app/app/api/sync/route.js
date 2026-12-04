@@ -56,33 +56,43 @@ export async function GET(req) {
     const url = new URL(req.url);
     const clientRev = url.searchParams.get("rev");
     const clientDate = url.searchParams.get("date");
+    const clientBoot = String(url.searchParams.get("boot") || "").trim();
     const scope = String(url.searchParams.get("scope") || "full").toLowerCase();
     const targetStore = normalizeStoreId(url.searchParams.get("storeId") || "TIPTUR-HUB-KA44");
     const session = await getSessionFromRequest(req);
+    const noStoreHeaders = {
+      "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+      Pragma: "no-cache",
+    };
 
     // Server-side RBAC check when requesting scoped SM/ASM dashboard state
     if ((scope === "sm" || scope === "asm") && session) {
       const rbac = checkRoleAndStoreScope(session, ["SM", "ASM", "MD"], targetStore);
       if (!rbac.ok) {
-        return NextResponse.json({ error: rbac.error }, { status: rbac.status });
+        return NextResponse.json({ error: rbac.error }, { status: rbac.status, headers: noStoreHeaders });
       }
     }
 
     const state = await loadAndReapState();
+    const sameBoot = !clientBoot || clientBoot === SERVER_BOOT_ID;
 
     if (
+      sameBoot &&
       clientRev &&
       Number(clientRev) === Number(state.revision) &&
       (!clientDate || clientDate === state.dateKey)
     ) {
-      return NextResponse.json({
-        unchanged: true,
-        revision: state.revision,
-        stockVersion: state.stockVersion,
-        dateKey: state.dateKey,
-        persistenceMode: getPersistenceMode(),
-        serverBootId: SERVER_BOOT_ID,
-      });
+      return NextResponse.json(
+        {
+          unchanged: true,
+          revision: state.revision,
+          stockVersion: state.stockVersion,
+          dateKey: state.dateKey,
+          persistenceMode: getPersistenceMode(),
+          serverBootId: SERVER_BOOT_ID,
+        },
+        { headers: noStoreHeaders }
+      );
     }
 
     const scopedState = buildScopedStateSnapshot(state, {
@@ -91,14 +101,17 @@ export async function GET(req) {
       userEmail: session?.email || "",
     });
 
-    return NextResponse.json({
-      state: scopedState,
-      revision: state.revision,
-      stockVersion: state.stockVersion,
-      dateKey: state.dateKey,
-      persistenceMode: getPersistenceMode(),
-      serverBootId: SERVER_BOOT_ID,
-    });
+    return NextResponse.json(
+      {
+        state: scopedState,
+        revision: state.revision,
+        stockVersion: state.stockVersion,
+        dateKey: state.dateKey,
+        persistenceMode: getPersistenceMode(),
+        serverBootId: SERVER_BOOT_ID,
+      },
+      { headers: noStoreHeaders }
+    );
   } catch (err) {
     return NextResponse.json(
       { error: err?.message || "Sync read failed" },
@@ -402,7 +415,27 @@ export async function POST(req) {
           });
 
           if (!updatedOrder) {
-            return { skipRevisionBump: true };
+            // Cold serverless instance resilience: if UPDATE_ORDER arrives with fullOrder on a fresh container,
+            // upsert the order so Rider's "delivered" / Picker's "staged" update is NEVER lost!
+            const fallbackOrder =
+              payload.fullOrder && typeof payload.fullOrder === "object"
+                ? payload.fullOrder
+                : null;
+            if (fallbackOrder || updates?.status) {
+              updatedOrder = {
+                ...(fallbackOrder || {}),
+                ...updates,
+                id: fallbackOrder?.id || orderId,
+                orderId: fallbackOrder?.orderId || orderId,
+                orderNumber: fallbackOrder?.orderNumber || orderId,
+                storeId: fallbackOrder?.storeId || targetStoreId,
+                createdAt: fallbackOrder?.createdAt || new Date().toISOString(),
+                updatedAt: new Date().toISOString(),
+              };
+              next.orders = [updatedOrder, ...(next.orders || []).slice(0, 299)];
+            } else {
+              return { skipRevisionBump: true };
+            }
           }
 
           // Trigger live status update email notification (EMAIL 2+) for customer

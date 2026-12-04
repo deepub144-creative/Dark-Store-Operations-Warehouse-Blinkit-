@@ -590,14 +590,18 @@ export default function DeliveryCaptainApp() {
         needsCustomerRating: true,
       };
 
-      updateLiveOrder(currentOrder.id, {
-        status: "delivered",
-        stage: "Delivered",
-        deliveredAt: deliveredOrder.deliveredAt,
-        deliveryDurationSec: elapsedSec,
-        totalSlaSec: deliveredOrder.totalSlaSec,
-        needsCustomerRating: true,
-      });
+      updateLiveOrder(
+        currentOrder.id,
+        {
+          status: "delivered",
+          stage: "Delivered",
+          deliveredAt: deliveredOrder.deliveredAt,
+          deliveryDurationSec: elapsedSec,
+          totalSlaSec: deliveredOrder.totalSlaSec,
+          needsCustomerRating: true,
+        },
+        { fullOrder: deliveredOrder }
+      );
 
       broadcastEvent("ORDER_DELIVERED", deliveredOrder);
 

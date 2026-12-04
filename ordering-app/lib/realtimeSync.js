@@ -402,9 +402,10 @@ export async function fetchCloudHubState({ force = false, signal = null, scope =
   const todayKey = getTodayISTDateKey();
   const safeScope = String(scope || "full").toLowerCase();
   const scopeParam = safeScope && safeScope !== "full" ? `&scope=${encodeURIComponent(safeScope)}` : "";
+  const bootParam = lastSeenServerBootId ? `&boot=${encodeURIComponent(lastSeenServerBootId)}` : "";
   const revQuery =
-    !force && lastKnownRevision && lastKnownDateKey === todayKey
-      ? `?rev=${encodeURIComponent(lastKnownRevision)}&date=${encodeURIComponent(todayKey)}${scopeParam}`
+    !force && lastKnownRevision && lastKnownDateKey === todayKey && lastSeenServerBootId
+      ? `?rev=${encodeURIComponent(lastKnownRevision)}&date=${encodeURIComponent(todayKey)}${bootParam}${scopeParam}&_t=${Date.now()}`
       : `?t=${Date.now()}${scopeParam}`;
 
   const task = (async () => {
@@ -412,7 +413,7 @@ export async function fetchCloudHubState({ force = false, signal = null, scope =
       const res = await apiFetch(`/api/sync${revQuery}`, {
         timeoutMs: 8000,
         retries: 1,
-        dedupe: !force,
+        dedupe: false,
         signal,
       });
       if (!res.ok || !res.data) return null;
@@ -450,21 +451,62 @@ export async function fetchCloudHubState({ force = false, signal = null, scope =
         if (
           json.persistenceMode === "memory" &&
           json.serverBootId &&
-          !hydratedServerBoots.has(json.serverBootId) &&
-          (safeStorage.get("auditx_wh_session", null) || safeStorage.get("auditx_staff", null)) &&
-          shouldRehydrateServer(validated, applied)
+          !hydratedServerBoots.has(json.serverBootId)
         ) {
           if (hydratedServerBoots.size > 30) hydratedServerBoots.clear();
           hydratedServerBoots.add(json.serverBootId);
-          apiFetch("/api/sync", {
-            method: "POST",
-            body: {
-              action: "SYNC_REHYDRATE_STATE",
-              payload: { state: applied },
-            },
-            timeoutMs: 8000,
-            retries: 1,
-          }).catch(() => {});
+          // Re-push any newer local orders (e.g. freshly delivered/staged/picked) when a cold serverless container boots empty
+          const serverOrderMap = new Map(
+            safeArr(validated.orders).map((o) => [String(o?.id || o?.orderId || ""), o])
+          );
+          const localNewerOrders = safeArr(applied.orders)
+            .filter((lo) => {
+              const id = String(lo?.id || lo?.orderId || "");
+              if (!id) return false;
+              const so = serverOrderMap.get(id);
+              return !so || String(so.status || "").toLowerCase() !== String(lo.status || "").toLowerCase();
+            })
+            .slice(0, 6);
+          for (const lo of localNewerOrders) {
+            apiFetch("/api/sync", {
+              method: "POST",
+              body: {
+                action: "UPDATE_ORDER",
+                payload: {
+                  orderId: lo.id || lo.orderId,
+                  updates: {
+                    status: lo.status,
+                    stage: lo.stage,
+                    assignedRack: lo.assignedRack,
+                    pickerId: lo.pickerId,
+                    pickerName: lo.pickerName,
+                    captainId: lo.captainId,
+                    captainName: lo.captainName,
+                    deliveredAt: lo.deliveredAt,
+                    dispatchedAt: lo.dispatchedAt,
+                    stagedAt: lo.stagedAt,
+                  },
+                  fullOrder: lo,
+                },
+              },
+              timeoutMs: 6000,
+              retries: 0,
+            }).catch(() => {});
+          }
+          if (
+            (safeStorage.get("auditx_wh_session", null) || safeStorage.get("auditx_staff", null)) &&
+            shouldRehydrateServer(validated, applied)
+          ) {
+            apiFetch("/api/sync", {
+              method: "POST",
+              body: {
+                action: "SYNC_REHYDRATE_STATE",
+                payload: { state: applied },
+              },
+              timeoutMs: 8000,
+              retries: 1,
+            }).catch(() => {});
+          }
         }
         return { state: applied, persistenceMode: json.persistenceMode };
       }
@@ -1175,6 +1217,7 @@ export function updateLiveOrder(orderId, updates, opts = {}) {
 
     if (!updatedOrder) {
       updatedOrder = {
+        ...(opts.fullOrder && typeof opts.fullOrder === "object" ? opts.fullOrder : {}),
         id: orderId,
         orderId,
         ...updates,
@@ -1221,7 +1264,12 @@ export function updateLiveOrder(orderId, updates, opts = {}) {
 
     if (!opts.skipCloud) {
       const idemKey = `upd_${orderId}_${updates?.status || "patch"}_${Math.floor(Date.now() / 1500)}`;
-      dispatchCloudAction("UPDATE_ORDER", { orderId, updates, idempotencyKey: idemKey });
+      dispatchCloudAction("UPDATE_ORDER", {
+        orderId,
+        updates,
+        fullOrder: updatedOrder,
+        idempotencyKey: idemKey,
+      });
     }
 
     return updatedOrder;
